@@ -1932,31 +1932,43 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let post_load_cap = (logical / 4).clamp(2, 4).min(steady);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    let mut raised: Option<bool> = None;
+                    let mut last_prio: Option<i32> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
+                        if leaves(i, steady, holding_input()) || (world_loaded() && i >= post_load_cap) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
                         let asked = Instant::now();
                         let p = next();
                         // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
+                        // and lowest priority once in steady gameplay so
+                        // background shader compiles never starve frames/audio.
                         let raise = raised_now(holding_input(), raise_in_hold());
-                        if raised != Some(raise) {
-                            raised = Some(raise);
+                        let want_prio = if raise {
+                            0 // THREAD_PRIORITY_NORMAL
+                        } else if world_loaded() {
+                            -2 // THREAD_PRIORITY_LOWEST
+                        } else {
+                            -1 // THREAD_PRIORITY_BELOW_NORMAL
+                        };
+                        if last_prio != Some(want_prio) {
+                            last_prio = Some(want_prio);
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority =
-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let priority = match want_prio {
+                                    0 => THREAD_PRIORITY_NORMAL,
+                                    -2 => THREAD_PRIORITY_LOWEST,
+                                    _ => THREAD_PRIORITY_BELOW_NORMAL,
+                                };
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
