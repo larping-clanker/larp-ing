@@ -8637,6 +8637,7 @@ impl Host {
                 "heap_scatter breakdown (>=5ms)"
             );
         }
+        true
     }
 
     /// Copies surviving textures out of a superseded alias pool heap into
