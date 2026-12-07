@@ -1247,8 +1247,29 @@ fn voice_log(xma: &Xma) {
 /// rather keeps the decoder out of the way of everything sets 0.
 const XMA_WORKERS: usize = 2;
 
+/// Computes the `(worker_id, total_workers)` assignment for a set of spawn
+/// outcomes so a partial spawn failure cleanly falls back to 1 worker covering
+/// all slots (no orphaned even/odd partition and no mismatched wake slot).
+#[cfg(test)]
+fn xma_worker_slots(spawned_ok: &[bool]) -> Vec<(usize, usize)> {
+    let total = spawned_ok.iter().filter(|&&ok| ok).count();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut next_id = 0usize;
+    let mut out = Vec::with_capacity(total);
+    for &ok in spawned_ok {
+        if ok {
+            out.push((next_id, total));
+            next_id += 1;
+        }
+    }
+    out
+}
+
 fn wake_decoder() {
-    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    static DECODERS: OnceLock<Vec<(usize, std::thread::Thread)>> = OnceLock::new();
+    static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
     static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
     let threads = DECODERS.get_or_init(|| {
@@ -1256,9 +1277,9 @@ fn wake_decoder() {
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, workers = XMA_WORKERS, "XMA decoder: threads (LARP_XMA_PRIORITY)");
-        let mut spawned = Vec::with_capacity(XMA_WORKERS);
-        for worker_id in 0..XMA_WORKERS {
+        let mut spawned: Vec<(usize, std::thread::Thread)> = Vec::with_capacity(XMA_WORKERS);
+        for attempt in 0..XMA_WORKERS {
+            let worker_id = spawned.len();
             let res = std::thread::Builder::new()
                 .name(format!("larp XMA decoder {worker_id}"))
                 .spawn(move || {
@@ -1275,7 +1296,8 @@ fn wake_decoder() {
                         if worker_id == 0 {
                             voice_log(&xma());
                         }
-                        xma().pump_partition(&mut busy, worker_id, XMA_WORKERS);
+                        let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
+                        xma().pump_partition(&mut busy, worker_id, workers);
                         if DIRTY[worker_id].load(Ordering::Acquire) {
                             continue;
                         }
@@ -1287,16 +1309,50 @@ fn wake_decoder() {
                         PARKED[worker_id].store(false, Ordering::Release);
                     }
                 });
-            if let Ok(handle) = res {
-                spawned.push(handle.thread().clone());
+            match res {
+                Ok(handle) => {
+                    spawned.push((worker_id, handle.thread().clone()));
+                    ACTIVE_WORKERS.store(spawned.len(), Ordering::Release);
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "XMA decoder: worker failed to spawn");
+                }
             }
         }
+        tracing::info!(
+            priority,
+            workers = spawned.len(),
+            "XMA decoder: threads (LARP_XMA_PRIORITY)"
+        );
         spawned
     });
-    for (worker_id, thread) in threads.iter().enumerate() {
+    for &(worker_id, ref thread) in threads {
         DIRTY[worker_id].store(true, Ordering::SeqCst);
         if PARKED[worker_id].load(Ordering::SeqCst) && PARKED[worker_id].swap(false, Ordering::AcqRel) {
             thread.unpark();
+        }
+    }
+}
+
+#[cfg(test)]
+mod xma_worker_tests {
+    use super::xma_worker_slots;
+
+    #[test]
+    fn partial_spawn_failure_falls_back_to_single_worker_covering_all_slots() {
+        assert_eq!(xma_worker_slots(&[true, true]), vec![(0, 2), (1, 2)]);
+        assert_eq!(xma_worker_slots(&[true, false]), vec![(0, 1)]);
+        assert_eq!(xma_worker_slots(&[false, true]), vec![(0, 1)]);
+        assert_eq!(xma_worker_slots(&[false, false]), Vec::<(usize, usize)>::new());
+
+        // Verify partition coverage for both 2-worker and 1-worker fallback.
+        for plan in [xma_worker_slots(&[true, true]), xma_worker_slots(&[false, true])] {
+            let mut covered: Vec<usize> = plan
+                .iter()
+                .flat_map(|&(id, total)| (id..17).step_by(total))
+                .collect();
+            covered.sort_unstable();
+            assert_eq!(covered, (0..17).collect::<Vec<_>>());
         }
     }
 }
