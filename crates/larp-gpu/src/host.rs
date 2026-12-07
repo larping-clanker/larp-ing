@@ -8241,6 +8241,13 @@ impl Host {
                     });
                 }
             }
+            // Start non-heap copy-queue work before CPU scatter packing/recording
+            // so the copy queue advances concurrently and reduces behind_copies wait.
+            if !copies.is_empty() && heap_refs.len() >= 64 {
+                self.copy_send_refs(number, &copies);
+                self.signal_copies();
+                copies.clear();
+            }
             let scattered = !heap_refs.is_empty() && self.heap_scatter_send(number, &heap_refs);
             if !scattered {
                 copies.extend(heap_refs);
@@ -8521,6 +8528,9 @@ impl Host {
             retire(new_tex.clone());
         }
         self.card_sent(crate::queues::GRAPHICS);
+        true
+    }
+
     /// Dispatches a GPU scatter compute shader on the graphics queue for
     /// 4-byte-aligned `CopyClass::Heap` copies into the single fed-heap card
     /// buffer, replacing thousands of D3D12 `CopyBufferRegion` CPU calls with
