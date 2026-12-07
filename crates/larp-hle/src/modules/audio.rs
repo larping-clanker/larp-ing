@@ -931,14 +931,22 @@ impl Xma {
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_partition(busy, 0, 1);
+    }
+
+    /// Fill the enabled contexts belonging to `worker_id` out of `workers`
+    /// (`index % workers == worker_id`), releasing each voice's lock between
+    /// blocks so concurrent workers never contend on the same slot.
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker_id: usize, workers: usize) {
         if self.array == 0 {
             return;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+        busy.extend((worker_id..self.slots.len()).step_by(workers).filter_map(|i| {
+            (self.slots[i].state.load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
         }));
         let mut active = 0;
         let mut first = true;
@@ -1237,47 +1245,59 @@ fn voice_log(xma: &Xma) {
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
+const XMA_WORKERS: usize = 2;
+
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let thread = DECODER.get_or_init(|| {
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    let threads = DECODERS.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
+        tracing::info!(priority, workers = XMA_WORKERS, "XMA decoder: threads (LARP_XMA_PRIORITY)");
+        let mut spawned = Vec::with_capacity(XMA_WORKERS);
+        for worker_id in 0..XMA_WORKERS {
+            let res = std::thread::Builder::new()
+                .name(format!("larp XMA decoder {worker_id}"))
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    let mut busy = Vec::new();
+                    loop {
+                        DIRTY[worker_id].store(false, Ordering::SeqCst);
+                        #[cfg(feature = "diagnostics")]
+                        if worker_id == 0 {
+                            voice_log(&xma());
+                        }
+                        xma().pump_partition(&mut busy, worker_id, XMA_WORKERS);
+                        if DIRTY[worker_id].load(Ordering::Acquire) {
+                            continue;
+                        }
+                        PARKED[worker_id].store(true, Ordering::SeqCst);
+                        if !DIRTY[worker_id].load(Ordering::SeqCst) {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                        PARKED[worker_id].store(false, Ordering::Release);
                     }
-                    PARKED.store(false, Ordering::Release);
-                }
-            })
-            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+                });
+            if let Ok(handle) = res {
+                spawned.push(handle.thread().clone());
+            }
+        }
+        spawned
     });
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+    for (worker_id, thread) in threads.iter().enumerate() {
+        DIRTY[worker_id].store(true, Ordering::SeqCst);
+        if PARKED[worker_id].load(Ordering::SeqCst) && PARKED[worker_id].swap(false, Ordering::AcqRel) {
+            thread.unpark();
+        }
     }
 }
 
