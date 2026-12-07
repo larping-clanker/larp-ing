@@ -1251,8 +1251,39 @@ impl HostHeap {
                 .get(index as usize)
                 .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::poolheap::resource_placement))
                 .is_some_and(|p| p != 0 && p < before);
-            if still_stale {
-                self.unmake(index);
+            if still_stale {                self.unmake(index);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Unmakes any shader-visible descriptor slot whose view table entry has
+    /// ended (`descriptor::forget`, because its title `Resource` was released),
+    /// so released committed textures and buffers cannot stay pinned in VRAM.
+    pub(crate) fn unmake_ended_views(&self) -> usize {
+        let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
+        for (idx, slot) in self.made.iter().enumerate() {
+            let key = slot.load(std::sync::atomic::Ordering::Relaxed);
+            if key == 0 || key == REMADE_AWAY {
+                continue;
+            }
+            let generation = (key >> 32) as u32;
+            if super::is_table_generation(generation) {
+                candidates.push((idx as u32, key as u32, generation));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let ended = super::filter_ended_entries(&candidates);
+        let mut count = 0;
+        for (index, expected_key) in ended {
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {                self.unmake(index);
                 count += 1;
             }
         }
