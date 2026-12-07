@@ -616,7 +616,7 @@ pub(crate) fn note_gameplay_frames(frames: u64) {
     GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
 }
 
-fn world_loaded() -> bool {
+pub(crate) fn world_loaded() -> bool {
     GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
 }
 
