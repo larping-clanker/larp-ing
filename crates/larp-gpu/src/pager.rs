@@ -187,32 +187,31 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
-/// Maximum headroom added above the lowered category target in the total
-/// streaming pool (`g_mem_stream_pool_budget`) for uncategorized required
-/// loads (UI, map, phone, gallery, base world data), further clamped against
-/// the DXGI adapter process budget (`55%`) so 8 GB cards never overflow WDDM
-/// VRAM into a permanent ~5 fps eviction lockup.
-const TARGET_POOL_HEADROOM: u64 = 1024 << 20;
-const FALLBACK_POOL_HEADROOM: u64 = 512 << 20;
+/// Maximum allocation size eligible for the small-allocation budget reserve
+/// (`256 KiB`: covers 64 KiB small pages, UI/map tiles, and 213 KiB phone
+/// gallery thumbnails while keeping large world textures/geometry strictly
+/// bounded by `g_mem_stream_pool_budget`).
+const SMALL_RESERVE_MAX_ALLOC: u64 = 256 << 10;
+/// Protected headroom above a lowered `g_mem_stream_pool_budget` reserved
+/// exclusively for small allocations (`<= SMALL_RESERVE_MAX_ALLOC`), clamped
+/// to [`NATIVE_BUDGET`].
+const SMALL_RESERVE_BYTES: u64 = 128 << 20;
+/// The title's native `g_mem_stream_pool_budget` before [`lower_budget`]
+/// lowered it (`0` if never lowered).
+static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
-/// Computes the capped total streaming pool budget for a lowered category
-/// target `asked` against the title's native pool `own` and the process's
-/// DXGI card memory budget `process_budget`:
-/// - Adds up to `1024 MiB` of headroom above `asked` for required loads.
-/// - Clamps the total pool to `55%` of `process_budget` (never below `asked`)
-///   when `process_budget` is known, or `asked + 512 MiB` when unknown.
-/// - Never exceeds the title's native pool `own`, aligned down to 64 KiB.
-fn bounded_pool_budget(asked: u64, own: u64, process_budget: u64) -> u64 {
-    if asked == 0 || own == 0 || asked >= own {
-        return own & !0xFFFF;
-    }
-    let cap = if process_budget > 0 {
-        let adapter_cap = ((u128::from(process_budget) * 55) / 100) as u64;
-        asked.saturating_add(TARGET_POOL_HEADROOM).min(adapter_cap.max(asked))
+/// Returns the effective pool budget ceiling for a hand-out of `bytes`:
+/// large allocations always respect `budget`, while small allocations
+/// (`<= SMALL_RESERVE_MAX_ALLOC`) may draw from up to [`SMALL_RESERVE_BYTES`]
+/// above a lowered `budget` (never exceeding `native_budget`) so UI/map/phone
+/// gallery thumbnails are not starved when large world streams fill `budget`.
+#[inline]
+fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
+    if bytes <= SMALL_RESERVE_MAX_ALLOC && native_budget > budget {
+        budget.saturating_add(SMALL_RESERVE_BYTES).min(native_budget)
     } else {
-        asked.saturating_add(FALLBACK_POOL_HEADROOM)
-    };
-    cap.min(own) & !0xFFFF
+        budget
+    }
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -288,18 +287,15 @@ fn lower_budget() {
             at.write_volatile(c[1]);
         }
     }
-    let pool = bounded_pool_budget(asked, own, process);
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(pool) };
+    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    NATIVE_BUDGET.store(own, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({} MB category target + {} MB bounded \
-         headroom, {}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
-        pool >> 20,
         asked >> 20,
-        pool.saturating_sub(asked) >> 20,
         source,
         mb(0),
         mb(1)
@@ -747,7 +743,8 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        let limit = budget_limit_for(PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed));
+        if t.used().saturating_add(PAGE as u64) > limit {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -870,7 +867,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let limit = budget_limit_for(total, t.budget(), NATIVE_BUDGET.load(Relaxed));
+    if t.used().saturating_add(total) > limit {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1318,25 +1316,26 @@ mod tests {
     }
 
     #[test]
-    fn bounded_pool_budget_adds_clamped_headroom_without_exceeding_native_pool() {
+    fn small_alloc_reserve_protects_small_handouts_without_raising_large_cap() {
+        const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
+        let lowered = 2800 * MIB;
         let native = 6236 * MIB;
-        let budget_8gb = 7131 * MIB;
-        // 8 GB card (7131 MiB WDDM budget, 55% = 3922 MiB):
-        // - 2800 MiB target + 1024 MiB headroom = 3824 MiB (below 3922 MiB adapter cap).
-        assert_eq!(bounded_pool_budget(2800 * MIB, native, budget_8gb), 3824 * MIB);
-        // - 3200 MiB target + 1024 MiB = 4224 MiB -> clamped to 55% adapter cap (~3922 MiB).
-        assert_eq!(
-            bounded_pool_budget(3200 * MIB, native, budget_8gb),
-            (((u128::from(budget_8gb) * 55) / 100) as u64) & !0xFFFF
-        );
-        // - Target already above 55% cap still stays at least at the asked target.
-        assert_eq!(bounded_pool_budget(4200 * MIB, native, budget_8gb), 4200 * MIB);
-        // Unknown process budget falls back to +512 MiB headroom.
-        assert_eq!(bounded_pool_budget(2800 * MIB, native, 0), (2800 + 512) * MIB);
-        // Never exceeds the native console pool.
-        assert_eq!(bounded_pool_budget(5800 * MIB, native, 16384 * MIB), native);
-        assert_eq!(bounded_pool_budget(native, native, 16384 * MIB), native);
+
+        // Small allocations (<= 256 KiB) get up to +128 MiB reserve above a lowered budget.
+        assert_eq!(budget_limit_for(64 * KIB, lowered, native), (2800 + 128) * MIB);
+        assert_eq!(budget_limit_for(256 * KIB, lowered, native), (2800 + 128) * MIB);
+
+        // Large allocations (> 256 KiB) remain strictly bounded by the lowered budget.
+        assert_eq!(budget_limit_for(320 * KIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(4 * MIB, lowered, native), lowered);
+
+        // Unlowered / native pools (native == 0 or budget >= native) never exceed budget.
+        assert_eq!(budget_limit_for(64 * KIB, native, 0), native);
+        assert_eq!(budget_limit_for(64 * KIB, native, native), native);
+
+        // Near-native lowered budget is clamped to the native ceiling.
+        assert_eq!(budget_limit_for(64 * KIB, (6236 - 32) * MIB, native), native);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
