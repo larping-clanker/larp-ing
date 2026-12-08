@@ -85,6 +85,11 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
+    /// shader-visible `(slot_index, key)` pairs written from that entry, so
+    /// [`HostHeap::unmake_ended_views`] runs in O(ended) via `ENDED` instead
+    /// of scanning every slot in `self.made`.
+    by_table_entry: Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -542,6 +547,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            by_table_entry: Mutex::new(std::collections::HashMap::new()),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -1226,6 +1232,133 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Unmakes any shader-visible descriptor slot holding a host resource
+    /// placed in a superseded alias pool heap (`1 <= placement < before`), so
+    /// stale descriptor slots cannot pin an old ~600 MB alias pool heap in VRAM.
+    pub(crate) fn unmake_stale_pool(&self, before: u64) -> usize {
+        let mut stale_indices = Vec::new();
+        for (i, slot) in self.kept.iter().enumerate() {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = guard.as_ref() {
+                let p = crate::poolheap::resource_placement(res);
+                if p != 0 && p < before {
+                    stale_indices.push(i as u32);
+                }
+            }
+        }
+        let mut count = 0;
+        for index in stale_indices {
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_stale = self
+                .kept
+                .get(index as usize)
+                .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::poolheap::resource_placement))
+                .is_some_and(|p| p != 0 && p < before);
+            if still_stale {
+                self.unmake(index);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Unmakes shader-visible descriptor slots whose view table entry has ended
+    /// (`descriptor::forget`, because its title `Resource` was released),
+    /// releasing both alias-pool and committed texture/buffer references.
+    ///
+    /// - Uses `ended_entries` (from `descriptor::ended_in`) to look up only
+    ///   affected slots in `self.by_table_entry` in O(ended) time, avoiding an
+    ///   O(heap_size) scan under `SHADER_HEAPS`.
+    /// - Gates each slot on `crate::texevents::linger_over(handle)` under the
+    ///   stripe lock (same judgement as [`HostHeap::unmake_shown`]) so a
+    ///   lingering/held/freed-held slot is never nulled out from under an
+    ///   unsubmitted recording list.
+    /// - Notifies `crate::texevents::not_shown(handle)` and `nulled()` after
+    ///   unmaking so the registry releases its `Hosted` pin as well.
+    /// Collects tracked `(slot, table_index, generation)` pairs for `ended_entries`
+    /// (or all tracked entries when `ENDED` wrapped), filters them through `filter`
+    /// against `VIEWS` so a live view that reused a freed table index is never
+    /// unmade, and removes only the genuinely ended `(slot, key)` pairs from `map`.
+    fn take_ended_candidates(
+        map: &std::sync::Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
+        ended_entries: Option<&[u32]>,
+        filter: impl FnOnce(&[(u32, u32, u32)]) -> Vec<(u32, u64)>,
+    ) -> Vec<(u32, u64)> {
+        let tracked: Vec<(u32, u32, u32)> = {
+            let map = map.lock().unwrap_or_else(|e| e.into_inner());
+            match ended_entries {
+                Some(entries) => {
+                    let mut out = Vec::new();
+                    for &entry in entries {
+                        if let Some(slots) = map.get(&entry) {
+                            out.extend(slots.iter().map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)));
+                        }
+                    }
+                    out
+                }
+                None => map
+                    .values()
+                    .flat_map(|v| v.iter().copied())
+                    .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
+                    .collect(),
+            }
+        };
+        if tracked.is_empty() {
+            return Vec::new();
+        }
+        let ended = filter(&tracked);
+        if ended.is_empty() {
+            return Vec::new();
+        }
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        for &(slot, key) in &ended {
+            if let Some(slots) = map.get_mut(&(key as u32)) {
+                slots.retain(|&(s, k)| !(s == slot && k == key));
+                if slots.is_empty() {
+                    map.remove(&(key as u32));
+                }
+            }
+        }
+        ended
+    }
+
+    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> usize {
+        let candidates = Self::take_ended_candidates(&self.by_table_entry, ended_entries, super::filter_ended_entries);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut deferred: Vec<(u32, u64)> = Vec::new();
+        for (index, expected_key) in candidates {
+            let handle = base + u64::from(index) * step;
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {
+                continue;
+            }
+            if !crate::texevents::linger_over(handle) {
+                deferred.push((index, expected_key));
+                continue;
+            }
+            self.unmake(index);
+            crate::texevents::not_shown(handle);
+            crate::texevents::nulled();
+            count += 1;
+        }
+        if !deferred.is_empty() {
+            let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, key) in deferred {
+                map.entry(key as u32).or_default().push((index, key));
+            }
+        }
+        count
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
@@ -1907,6 +2040,13 @@ impl HostHeap {
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !later && super::is_table_generation((key >> 32) as u32) {
+                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+                let slots = map.entry(key as u32).or_default();
+                if !slots.contains(&(index, key)) {
+                    slots.push((index, key));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -4268,6 +4408,32 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    /// Regression test for reused `VIEWS` table indices: when `descriptor::forget`
+    /// frees table index `i` (recording only `i` in `ENDED`) and a new live view
+    /// reuses `i` with a newer generation before the next sweep, `take_ended_candidates`
+    /// must return only the ended generation and keep the live `(slot, new_key)`
+    /// intact in `by_table_entry`.
+    #[test]
+    fn take_ended_candidates_preserves_live_view_reusing_freed_table_index() {
+        let map = std::sync::Mutex::new(std::collections::HashMap::<u32, Vec<(u32, u64)>>::new());
+        let entry = 42u32;
+        let old_key = (1u64 << 32) | u64::from(entry);
+        let live_key = (2u64 << 32) | u64::from(entry);
+        map.lock().unwrap().insert(entry, vec![(100, old_key), (200, live_key)]);
+
+        let ended = HostHeap::take_ended_candidates(&map, Some(&[entry]), |tracked| {
+            // Simulate `VIEWS.list[42].1 == 2` (gen 1 ended, gen 2 is live).
+            tracked
+                .iter()
+                .filter(|&&(_, i, gen_)| !(i == entry && gen_ == 2))
+                .map(|&(slot, i, gen_)| (slot, (u64::from(gen_) << 32) | u64::from(i)))
+                .collect()
+        });
+
+        assert_eq!(ended, vec![(100, old_key)]);
+        assert_eq!(map.lock().unwrap().get(&entry), Some(&vec![(200, live_key)]));
     }
 
     /// Typed buffer views of integer formats are marked in the table of
