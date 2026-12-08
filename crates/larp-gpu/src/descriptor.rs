@@ -334,6 +334,20 @@ pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
     total
 }
 
+/// Unmakes shader-visible descriptor slots across all registered heaps that
+/// hold a host resource from a superseded alias pool heap (`1 <= p < before`).
+pub(crate) fn unmake_stale_pool(before: u64) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_stale_pool(before);
+        }
+    }
+    total
+}
+
 /// Whether `generation` names a view table entry (a view of a title `Resource`
 /// object, as opposed to an inline constant/placed/mip view).
 pub(super) fn is_table_generation(generation: u32) -> bool {
@@ -380,7 +394,6 @@ mod ended_sweep_tests {
         assert_eq!(ended, vec![(11, (2u64 << 32) | 0), (12, (1u64 << 32) | 5)]);
     }
 }
-
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
