@@ -1310,6 +1310,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_idle();
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
