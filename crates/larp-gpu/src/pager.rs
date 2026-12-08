@@ -187,6 +187,25 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Minimum and maximum headroom kept above the lowered category target in the
+/// total streaming pool (`g_mem_stream_pool_budget`), so transient bursts and
+/// required UI/map/phone loads do not spin-refuse against `used == target`
+/// while still enforcing a hard upper bound on 8 GB GPUs.
+const MIN_POOL_HEADROOM: u64 = 256 << 20;
+const MAX_POOL_HEADROOM: u64 = 512 << 20;
+
+/// Computes the capped total streaming pool budget for a lowered category
+/// target `asked` against the title's native pool `own`: adds `asked / 8`
+/// clamped to `[256 MiB, 512 MiB]`, never exceeding `own`, aligned down to
+/// 64 KiB.
+fn bounded_pool_budget(asked: u64, own: u64) -> u64 {
+    if asked == 0 || own == 0 || asked >= own {
+        return own & !0xFFFF;
+    }
+    let headroom = (asked / 8).clamp(MIN_POOL_HEADROOM, MAX_POOL_HEADROOM);
+    asked.saturating_add(headroom).min(own) & !0xFFFF
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -260,14 +279,18 @@ fn lower_budget() {
             at.write_volatile(c[1]);
         }
     }
+    let pool = bounded_pool_budget(asked, own);
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    unsafe { (t.budget as *mut u64).write_volatile(pool) };
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({} MB category target + {} MB bounded \
+         headroom, {}), its category budgets from {} MB to {} MB",
         own >> 20,
+        pool >> 20,
         asked >> 20,
+        pool.saturating_sub(asked) >> 20,
         source,
         mb(0),
         mb(1)
@@ -1283,6 +1306,21 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn bounded_pool_budget_adds_clamped_headroom_without_exceeding_native_pool() {
+        const MIB: u64 = 1 << 20;
+        let native = 5120 * MIB;
+        // Low target (1600 MiB): 1600/8 = 200 MiB -> clamped up to 256 MiB headroom.
+        assert_eq!(bounded_pool_budget(1600 * MIB, native), (1600 + 256) * MIB);
+        // Typical 8 GB target (2800 MiB): 2800/8 = 350 MiB headroom -> 3150 MiB cap.
+        assert_eq!(bounded_pool_budget(2800 * MIB, native), (2800 + 350) * MIB);
+        // High target (4400 MiB): 4400/8 = 550 MiB -> clamped down to 512 MiB headroom.
+        assert_eq!(bounded_pool_budget(4400 * MIB, native), (4400 + 512) * MIB);
+        // Near-native target: never exceeds the native console pool.
+        assert_eq!(bounded_pool_budget(4900 * MIB, native), native);
+        assert_eq!(bounded_pool_budget(native, native), native);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
