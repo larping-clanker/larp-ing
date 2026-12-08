@@ -6745,14 +6745,24 @@ fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    let (written, by_copy) = {
-        let line = line();
-        if line.written.is_empty() {
-            return None;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with(|cell| {
+        let (written, by_copy) = &mut *cell.borrow_mut();
+        written.clear();
+        by_copy.clear();
+        {
+            let line = line();
+            if line.written.is_empty() {
+                return None;
+            }
+            written.extend_from_slice(&line.written);
+            by_copy.extend_from_slice(&line.by_copy);
         }
-        (line.written.clone(), line.by_copy.clone())
-    };
-    blocked_by(&written, &by_copy, runs, true)
+        blocked_by(written, by_copy, runs, true)
+    })
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -6862,33 +6872,42 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for list in runs {
-        for step in &list.deferred().copies {
-            // A range brought up to date exactly by the engine's size
-            // (`Step::Exact`) leaves what shaders may be writing alone just
-            // as a plain refresh does.
-            let refreshed = match step {
-                Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
-                Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
-                _ => None,
-            };
-            if let Some((shadow, address, len)) = refreshed
-                && shadow.writes_pending()
-            {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+    thread_local! {
+        static SPANS: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, usize, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SPANS.with(|cell| {
+        let mut spans = cell.borrow_mut();
+        spans.clear();
+        for list in runs {
+            for step in &list.deferred().copies {
+                // A range brought up to date exactly by the engine's size
+                // (`Step::Exact`) leaves what shaders may be writing alone just
+                // as a plain refresh does.
+                let refreshed = match step {
+                    Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
+                    Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
+                    _ => None,
+                };
+                if let Some((shadow, address, len)) = refreshed
+                    && shadow.writes_pending()
+                {
+                    match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+                        Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
+                        None => spans.push((shadow.clone(), *address, *address + *len)),
+                    }
                 }
             }
         }
-    }
-    // The title's bytes are put in beside the flights' writes; a settle is
-    // still due where that could not be done. At most this many changed
-    // runs go up to copies in the card's memory, each a copy of its own
-    // there.
-    let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+        // The title's bytes are put in beside the flights' writes; a settle is
+        // still due where that could not be done. At most this many changed
+        // runs go up to copies in the card's memory, each a copy of its own
+        // there.
+        let mut runs_left = 512;
+        let stale = spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        spans.clear();
+        stale
+    })
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -14667,6 +14686,11 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        if draws >= 500.0 {
+            crate::pipeline::note_gameplay_frames(u64::from(self.frames));
+        } else {
+            crate::pipeline::note_non_gameplay_window();
+        }
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
