@@ -1,0 +1,46 @@
+name: Sync Fork Main on Release Push
+
+on:
+  push:
+    branches:
+      - 'release/*'
+  workflow_dispatch:
+    inputs:
+      release_branch:
+        description: 'Release branch to sync main to (e.g. release/v1.3.0-larp-ing.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync-main:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync main to release branch preserving fork README banner & workflows
+        env:
+          RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "larping-clanker[bot]"
+          git config user.email "larping-clanker@users.noreply.github.com"
+
+          git fetch origin "refs/heads/${RELEASE_REF}:refs/remotes/origin/${RELEASE_REF}"
+          git fetch origin "refs/heads/main:refs/remotes/origin/main"
+
+          # Keep current fork-only README banner and fork workflows from main
+          git checkout -B main "origin/${RELEASE_REF}"
+          git checkout origin/main -- README.md .github/workflows/mirror-gtahub-releases.yml .github/workflows/sync-main-on-release.yml
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(fork): sync main to ${RELEASE_REF} preserving README banner and mirror workflows"
+          fi
+          git push --force-with-lease origin main
+          echo "Synced main -> $(git rev-parse --short HEAD) (from ${RELEASE_REF})"
