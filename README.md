@@ -1,3 +1,18 @@
+> [!TIP]
+> ### `larp-ing` — Evidence-Based Performance, Frame-Pacing & Low-Memory Fork
+> **[Download Latest Release](https://github.com/larping-clanker/larp-ing/releases/latest)** | **[Automatic Mirror (`git.gtahub.st`)](https://git.gtahub.st/larping-clanker/larp-ing-mirror/releases)** | **[All Upstream PRs on `larpcity/larp`](https://github.com/larpcity/larp/pulls?q=is%3Apr+is%3Aopen+author%3Alarping-clanker)**
+>
+> Every single optimization in this fork is submitted upstream to [larpcity/larp](https://github.com/larpcity/larp) as an isolated, atomic pull request backed by paired A/B hardware benchmarks and AMD uProf profiling (zero clickbait, zero vendor-specific hacks), plus carefully vetted `Cache: NONE` community performance fixes.
+>
+> **How `larp-ing` addresses the biggest complaints across stock & other builds:**
+> - **Dramatically fewer stutters & frame spikes:** Stock upstream delivers great visuals, yet many players still run into driving hitches and `500+ ms` spikes. By moving mip transitions, post-load pipeline creation, and draw-state prep off critical threads, `larp-ing` cuts heavy stutters drastically and keeps frame pacing consistent.
+> - **Noticeably lower RAM & safe 8 GB VRAM headroom:** Many builds tracked by the community climb into `11–18 GB` of RAM and `10–13 GB` of VRAM, pushing 16 GB RAM and 8 GB GPU setups to the edge. Sharded descriptor cleanup, alias-pool reset eviction, bounded pools, and a small-allocation reserve under `--stream-budget` keep RAM usage significantly lower and VRAM safely within budget.
+> - **Zero "fork fatigue" (`Cache: NONE`):** Experimental forks often trade stability for 3–4x longer shader rebuilds, multi-minute startup input freezes, incompatible caches, or black/window texture flickering from custom shader hacks. `larp-ing` keeps **zero shader changes** relative to upstream `main`, stays **100% compatible with official upstream shader caches**, and avoids startup input locks through asynchronous post-load pipeline compilation.
+> - **Everyday playability fixes:** Clean mid-game F10 graphics/upscaler switching without VRAM leaks or error spam, reliable in-game phone photos and gallery thumbnails, and smoother multi-worker/SIMD audio in dense scenes.
+> - **Honest expectations:** When a GPU is already at `97–100%` load (such as high-resolution Ray Tracing without Frame Generation), no CPU or memory optimization doubles average FPS — the real difference you feel is **far smoother frame pacing, higher minimum FPS, lower RAM consumption, and drop-in upstream cache compatibility**. *(See the [latest release notes](https://github.com/larping-clanker/larp-ing/releases/latest) for current hardware benchmarks.)*
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
